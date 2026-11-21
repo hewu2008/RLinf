@@ -37,6 +37,7 @@ from rlinf.models.embodiment.openpi.modules.subtask import (
 from rlinf.models.embodiment.openpi.modules.subtask import (
     subtask_class_loss as compute_subtask_class_loss,
 )
+from rlinf.models.embodiment.sla.config import SLAConfig
 
 ArrayT = TypeVar("ArrayT", bound=torch.Tensor | np.ndarray)
 
@@ -202,6 +203,10 @@ class OpenPi0Config(Pi0Config):
     # Weight of the subtask class cross-entropy added to the action loss.
     subtask_class_loss_weight: float = 0.1
 
+    # Optional SLA spatial alignment loss. ``None`` (the default) keeps the
+    # original pi0.5 forward path unchanged.
+    sla: SLAConfig | None = None
+
     def __post_init__(self):
         if self.guidance_type not in _VALID_GUIDANCE_TYPES:
             raise ValueError(
@@ -269,7 +274,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
 
     @property
     def _no_split_names(self) -> list[str]:
-        return [
+        names = [
             "action_in_proj",
             "action_out_proj",
             "lm_head",
@@ -284,6 +289,9 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             # dtype-uniformity FSDP1 requires regardless of its neighbours.
             "subtask_classifier",
         ]
+        if getattr(self, "align_projector", None) is not None:
+            names.append("align_projector")
+        return names
 
     def __init__(
         self,
@@ -313,6 +321,10 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                 int(config.subtask_class_hidden_dim),
                 int(config.num_subtask_classes),
             )
+        # SLA alignment is opt-in: ``align_projector`` stays None and the forward
+        # path is unchanged unless a subclass enables it.
+        self.sla_config: SLAConfig | None = None
+        self.align_projector = None
         for name, module in self.named_modules():
             path_parts = name.split(".")
             setattr(module, "_fsdp_wrap_name", path_parts[-1] if path_parts else name)
@@ -478,8 +490,15 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         time=None,
         noise=None,
         token_ar_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute flow loss and detached per-sample loss for a language route."""
+        hidden_capture=None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Compute flow loss and detached per-sample loss for a language route.
+
+        ``hidden_capture`` is an optional
+        ``rlinf.models.embodiment.sla.dual_expert_forward.HiddenCaptureSpec``;
+        when set the fourth return value is the captured expert-0 block output
+        (``None`` otherwise).
+        """
         images = [img.to(device) for img in images]
         img_masks = [img_mask.to(device) for img_mask in img_masks]
         state = state.to(device)
@@ -520,17 +539,33 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         def forward_func(
             prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         ):
-            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
+            if hidden_capture is None:
+                (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
+                    attention_mask=att_2d_masks_4d,
+                    position_ids=position_ids,
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs, suffix_embs],
+                    use_cache=False,
+                    adarms_cond=[None, adarms_cond],
+                )
+                return prefix_out, suffix_out, None
+            from rlinf.models.embodiment.sla.dual_expert_forward import (
+                dual_expert_forward,
+            )
+
+            (prefix_out, suffix_out), _, captured = dual_expert_forward(
+                self.paligemma_with_expert,
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
                 inputs_embeds=[prefix_embs, suffix_embs],
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
+                hidden_capture=hidden_capture,
             )
-            return prefix_out, suffix_out
+            return prefix_out, suffix_out, captured
 
-        prefix_out, suffix_out = self._apply_checkpoint(
+        prefix_out, suffix_out, captured_hidden = self._apply_checkpoint(
             forward_func,
             prefix_embs,
             suffix_embs,
@@ -548,7 +583,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         per_element_loss = F.mse_loss(u_t, v_t, reduction="none")
         flow_loss = per_element_loss.mean()
         per_sample_loss = per_element_loss.detach().mean(dim=(-1, -2))
-        return flow_loss, per_sample_loss, prefix_out
+        return flow_loss, per_sample_loss, prefix_out, captured_hidden
 
     def subtask_lm_loss(
         self,
@@ -715,17 +750,21 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             noise = kwargs.get("noise")
         else:
             noise = self.sample_noise(actions.shape, device)
-        flow_loss, per_sample_loss, prefix_out = self._compute_flow_losses(
-            images=images,
-            img_masks=img_masks,
-            state=state,
-            actions=actions,
-            lang_tokens=final_lang_tokens,
-            lang_masks=final_lang_masks,
-            device=device,
-            time=time,
-            noise=noise,
-            token_ar_mask=getattr(observation, "token_ar_mask", None),
+        hidden_capture = self._sla_hidden_capture_spec(images)
+        flow_loss, per_sample_loss, prefix_out, captured_hidden = (
+            self._compute_flow_losses(
+                images=images,
+                img_masks=img_masks,
+                state=state,
+                actions=actions,
+                lang_tokens=final_lang_tokens,
+                lang_masks=final_lang_masks,
+                device=device,
+                time=time,
+                noise=noise,
+                token_ar_mask=getattr(observation, "token_ar_mask", None),
+                hidden_capture=hidden_capture,
+            )
         )
 
         conditional_count = conditional_mask.sum().item()
@@ -786,7 +825,34 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                     class_accuracy.detach().item()
                 )
 
+        extra = self._sla_extra_loss(data, prefix_out, captured_hidden, device)
+        if extra is not None:
+            extra_loss, extra_metrics = extra
+            total_loss = total_loss + extra_loss
+            metrics.update(extra_metrics)
         return total_loss, metrics
+
+    def _sla_hidden_capture_spec(self, images):
+        """Return the expert-0 capture spec for the SLA loss, or None.
+
+        The base CFG model has no alignment loss, so this returns ``None`` and
+        the flow pass uses the plain wheel forward unchanged.
+        """
+        return None
+
+    def _sla_extra_loss(
+        self,
+        data: dict[str, torch.Tensor],
+        prefix_out: torch.Tensor,
+        captured_hidden: torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, dict[str, float]] | None:
+        """Extra loss term for subclasses; ``None`` leaves the flow loss alone.
+
+        Returns ``(loss_to_add, metrics)``. ``OpenPi0ForCFGSLA`` overrides this
+        to add ``align_loss_coeff * align_loss`` using the captured hidden state.
+        """
+        return None
 
     def obs_processor(self, env_obs):
         processed_obs = {

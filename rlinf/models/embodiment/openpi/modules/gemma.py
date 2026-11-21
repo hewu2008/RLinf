@@ -45,6 +45,27 @@ from .utils import (
     torch_compile_enabled,
 )
 
+
+@dataclasses.dataclass(frozen=True)
+class HiddenCaptureSpec:
+    """Capture one expert's block output for the SLA alignment loss.
+
+    Mirrors the SLA JAX ``HiddenCaptureSpec``: ``layer_index`` is the post-FFN
+    residual output of the 0-indexed block (``None`` stacks every block along
+    dim 1), negative values index from the end, and ``token_count`` keeps only
+    the first tokens of the sequence.
+
+    Args:
+        expert_index: Which expert's hidden state to capture.
+        layer_index: Block whose output is captured, or ``None`` for all blocks.
+        token_count: Keep only the first ``token_count`` tokens when set.
+    """
+
+    expert_index: int
+    layer_index: int | None
+    token_count: int | None = None
+
+
 PALIGEMMA_VOCAB_SIZE = 257_152
 
 
@@ -648,6 +669,7 @@ class Module(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_prefix: bool = True,
         prefix_requires_grad: bool = True,
+        hidden_capture: HiddenCaptureSpec | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Full transformer forward pass.
 
@@ -659,9 +681,12 @@ class Module(nn.Module):
             kv_cache: optional KV cache for inference
             return_prefix: Compute expert-0 outputs through the final FFN and norm.
             prefix_requires_grad: Track gradients through the final prefix outputs.
+            hidden_capture: When set, also return the captured expert block
+                output as a third tuple element. Zero cost when ``None``.
 
         Returns:
-            (outputs, new_kv_cache)
+            (outputs, new_kv_cache), or (outputs, new_kv_cache, captured) when
+            ``hidden_capture`` is set.
         """
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
@@ -690,6 +715,16 @@ class Module(nn.Module):
             )
 
         new_layer_kv_caches = []
+        capture_index = None
+        stacked_capture: list[torch.Tensor] = []
+        captured: torch.Tensor | None = None
+        if hidden_capture is not None:
+            if hidden_capture.layer_index is None:
+                capture_index = None
+            elif hidden_capture.layer_index < 0:
+                capture_index = len(self.layers) + hidden_capture.layer_index
+            else:
+                capture_index = hidden_capture.layer_index
         for i, layer in enumerate(self.layers):
             layer_kv = layer_kv_caches[i] if i < len(layer_kv_caches) else None
             skip_prefix_ffn = not return_prefix and i == len(self.layers) - 1
@@ -718,6 +753,15 @@ class Module(nn.Module):
                 )
             new_layer_kv_caches.append(new_kv)
 
+            if hidden_capture is not None and xs[hidden_capture.expert_index] is not None:
+                hidden = xs[hidden_capture.expert_index]
+                if hidden_capture.token_count is not None:
+                    hidden = hidden[:, : hidden_capture.token_count, :]
+                if capture_index is None:
+                    stacked_capture.append(hidden)
+                elif captured is None and i == capture_index:
+                    captured = hidden
+
         # Return the list of per-layer KV caches
         kv_cache = tuple(new_layer_kv_caches)
 
@@ -733,7 +777,16 @@ class Module(nn.Module):
             else:
                 outputs.append(None)
 
-        return outputs, kv_cache
+        if hidden_capture is None:
+            return outputs, kv_cache
+        if capture_index is None:
+            return outputs, kv_cache, torch.stack(stacked_capture, dim=1)
+        if captured is None:
+            raise ValueError(
+                "hidden_capture.layer_index resolved to a block that never ran: "
+                f"{hidden_capture.layer_index}."
+            )
+        return outputs, kv_cache, captured
 
 
 def _apply_rope_eager(

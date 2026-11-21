@@ -2729,6 +2729,11 @@ EOF
     # past 0.22 and transformers refuses to import.
     uv pip install "tokenizers>=0.21,<0.22"
     uv pip uninstall pynvml || true
+
+    # Optional SLA spatial alignment: the vendored VGGT/OmniVGGT tree reads its
+    # frozen checkpoint through safetensors. Everything else it needs is already
+    # in the environment; see embodied/models/sla.txt.
+    uv pip install -r "$SCRIPT_DIR/embodied/models/sla.txt"
 }
 
 install_phyai_runtime() {

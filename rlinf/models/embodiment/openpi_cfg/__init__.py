@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from typing import TYPE_CHECKING
 
 import torch
 from omegaconf import DictConfig
+
+if TYPE_CHECKING:
+    from rlinf.models.embodiment.sla.config import SLAConfig
 
 
 def _apply_vlm_lora(model, rank: int) -> None:
@@ -50,6 +54,49 @@ def _apply_vlm_lora(model, rank: int) -> None:
         param.requires_grad = "lora_" in name
 
 
+def _sla_config_from_dict(raw) -> "SLAConfig | None":
+    """Build an ``SLAConfig`` from a YAML block, or None when absent."""
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.sla.config import SLAConfig
+
+    if raw is None:
+        return None
+    if isinstance(raw, SLAConfig):
+        return raw
+    data = (
+        OmegaConf.to_container(raw, resolve=True)
+        if OmegaConf.is_config(raw)
+        else dict(raw)
+    )
+    return SLAConfig(**data)
+
+
+def _warn_if_aligner_not_pretrained(checkpoint_keys, source, sla_enabled) -> None:
+    """Warn when SLA is on but the checkpoint has no projector weights.
+
+    A base pi0.5 (or subtask-only) checkpoint has no ``align_projector.*``
+    tensors, so ``load_state_dict(strict=False)`` silently leaves the projector
+    at its random init. That is the intended "post-training only" setup, but the
+    user should know the alignment loss is learning from scratch.
+    """
+    if not sla_enabled:
+        return
+    # Full-weight checkpoints may store the projector under an FSDP wrapper
+    # prefix (e.g. ``model.align_projector.`` or ``_fsdp_wrapped_module.``), so
+    # match the substring rather than only the bare prefix.
+    if not any("align_projector." in str(key) for key in checkpoint_keys):
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "SLA is enabled but %s has no 'align_projector.*' weights. The "
+            "alignment projector starts from random initialization and is trained "
+            "only during this post-training run; it is not warm-started from any "
+            "pretrained SLA checkpoint.",
+            source,
+        )
+
+
 def get_model(cfg: DictConfig, torch_dtype=None):
     import glob
 
@@ -72,6 +119,8 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     if override_config_kwargs is not None:
         for key, val in override_config_kwargs.items():
             actor_model_config.__dict__[key] = val
+    sla_config = _sla_config_from_dict(actor_model_config.__dict__.get("sla"))
+    actor_model_config.__dict__["sla"] = sla_config
     checkpoint_dir = download.maybe_download(str(cfg.model_path))
 
     full_weights_path = os.path.join(
@@ -81,24 +130,40 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         checkpoint_dir, "actor", "model_state_dict", "full_weights.pt"
     )
 
-    model: OpenPi0ForCFGActionPrediction = OpenPi0ForCFGActionPrediction(
-        actor_model_config
-    )
+    sla_enabled = sla_config is not None and sla_config.enabled
+    if sla_enabled:
+        from rlinf.models.embodiment.openpi_cfg.openpi_cfg_sla_model import (
+            OpenPi0ForCFGSLA,
+        )
+
+        model: OpenPi0ForCFGActionPrediction = OpenPi0ForCFGSLA(actor_model_config)
+    else:
+        model = OpenPi0ForCFGActionPrediction(actor_model_config)
     if actor_model_config.train_expert_only:
         model.freeze_vlm()
 
     if os.path.exists(full_weights_path):
         model_state_dict = torch.load(full_weights_path, map_location="cpu")
         model.load_state_dict(model_state_dict, strict=False)
+        _warn_if_aligner_not_pretrained(
+            model_state_dict.keys(), full_weights_path, sla_enabled
+        )
     elif os.path.exists(actor_full_weights_path):
         model_state_dict = torch.load(actor_full_weights_path, map_location="cpu")
         model.load_state_dict(model_state_dict, strict=False)
+        _warn_if_aligner_not_pretrained(
+            model_state_dict.keys(), actor_full_weights_path, sla_enabled
+        )
     else:
         weight_paths = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
         if not weight_paths:
             weight_paths = [os.path.join(checkpoint_dir, "model.safetensors")]
+        loaded_keys: set[str] = set()
         for weight_path in weight_paths:
             safetensors.torch.load_model(model, weight_path, strict=False)
+            with safetensors.safe_open(weight_path, framework="pt") as handle:
+                loaded_keys.update(handle.keys())
+        _warn_if_aligner_not_pretrained(loaded_keys, checkpoint_dir, sla_enabled)
 
     if cfg.get("is_lora", False):
         _apply_vlm_lora(model, int(cfg.get("lora_rank") or 32))
@@ -109,6 +174,10 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         # and requires one dtype. The head is not a wrap unit of its own, so it
         # has to follow the backbone precision it shares a unit with.
         model.subtask_classifier.to(dtype=torch.bfloat16)
+    if getattr(model, "align_projector", None) is not None:
+        # Same FSDP1 dtype-uniformity reason as the subtask head; the cosine loss
+        # itself is computed in fp32.
+        model.align_projector.to(dtype=torch.bfloat16)
     data_config = actor_train_config.data.create(
         actor_train_config.assets_dirs, actor_model_config
     )

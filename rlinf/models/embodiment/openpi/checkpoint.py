@@ -58,6 +58,26 @@ def _missing_pi0_keys(missing_keys) -> list[str]:
     return [key for key in missing_keys if key.startswith(_BARE_PI0_PREFIXES)]
 
 
+def _warn_if_aligner_not_pretrained(model, missing_keys, source) -> None:
+    """Warn when SLA is on but the checkpoint has no projector weights.
+
+    A base pi0.5 (or subtask-only) checkpoint carries no ``align_projector.*``
+    tensors, so the projector keeps its random init. That is the intended
+    post-training-only setup; the warning tells the user the alignment loss is
+    not warm-started from a pretrained SLA checkpoint.
+    """
+    if getattr(model, "align_projector", None) is None:
+        return
+    if any("align_projector." in str(key) for key in missing_keys):
+        logger.warning(
+            "SLA is enabled but %s has no 'align_projector.*' weights. The "
+            "alignment projector starts from random initialization and is trained "
+            "only during this post-training run; it is not warm-started from any "
+            "pretrained SLA checkpoint.",
+            source,
+        )
+
+
 def resolve_model_safetensors(model_path: Any) -> pathlib.Path | None:
     """Resolve a single-file safetensors checkpoint or its shard index."""
     path = pathlib.Path(model_path).expanduser()
@@ -193,6 +213,7 @@ def load_full_weights(model, weights_path, *, expect_rlt: bool) -> None:
         )
     else:
         logger.info("openpi: loaded full checkpoint from %s", weights_path)
+    _warn_if_aligner_not_pretrained(model, missing, weights_path)
 
 
 def _load_safetensors_state_dict(safetensors_path: pathlib.Path) -> dict:
@@ -279,3 +300,6 @@ def load_base_safetensors(model, safetensors_path) -> None:
             len(incompatible.missing_keys),
             incompatible.missing_keys[:4],
         )
+    _warn_if_aligner_not_pretrained(
+        model, incompatible.missing_keys, safetensors_path
+    )

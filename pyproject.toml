@@ -166,6 +166,10 @@ unfixable = []
 # A test's fixtures are read next to their assertions, where a missing type
 # costs nothing and the noise would be considerable.
 "tests/**.py" = ["ANN"]
+# Vendored VGGT/OmniVGGT sources (Meta license, not Apache) keep their upstream
+# style; linting them for RLinf conventions would rewrite third-party code.
+"rlinf/models/embodiment/sla/vggt/**" = ["ALL"]
+"rlinf/models/embodiment/sla/omnivggt/**" = ["ALL"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

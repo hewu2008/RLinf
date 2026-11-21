@@ -74,6 +74,10 @@ class Pi0Config:
     subtask_switch_patience: int = 1
     subtask_force_switch: int = 0
 
+    # Optional SLA spatial alignment loss. ``None`` keeps the SFT path
+    # unchanged; the worker builds the frozen target extractor when set.
+    sla: object | None = None
+
     def __post_init__(self):
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)

@@ -593,6 +593,69 @@ The configuration file is located at ``examples/offline_rl/config/cfg_rl_openpi.
 - ``train/actor/grad_norm``: Gradient norm
 
 
+SLA Spatial Alignment (Optional)
+------------------------------------------
+
+Step 4 can optionally add the SLA spatial alignment loss from *Spatial Forcing*
+on top of the flow-matching loss. The policy then also learns to match its
+image-token features against a frozen VGGT/OmniVGGT feature extractor, which
+improves spatial grounding without changing inference.
+
+The total loss becomes ``flow_loss + align_loss_coeff * align_loss`` (plus the
+subtask terms if enabled). The alignment loss takes expert-0's image tokens at
+``vla_layers_align`` and compares them, by masked cosine similarity, with the
+frozen target's ``vggt_layers_align`` features pooled onto the VLA token grid.
+It is a training-only regularizer; guidance sampling, the subtask heads, and RTC
+are untouched.
+
+**Enable it** by adding an ``sla`` block to ``actor.model.openpi`` (or by using
+the ready-made ``examples/offline_rl/config/cfg_rl_openpi_sla.yaml``):
+
+.. code:: yaml
+
+   actor:
+     model:
+       openpi:
+         sla:
+           enabled: true
+           align_target_model: "omnivggt"   # auto|vggt|omnivggt
+           vggt_weight_path: /path/to/omnivggt   # holds OmniVGGT.safetensors
+           vggt_dim: 1024
+           align_loss_coeff: 0.5
+           vla_layers_align: 12             # gemma_2b depth is 18; negatives index from the end
+           vla_adapt_layers_align: false
+           vggt_layers_align: -1            # OmniVGGT has 24 blocks
+           vggt_adapt_layers_align: false
+           pooling_func: "bilinear"
+           use_vggt_pe: true
+           use_vlm_norm: true
+           iSF_zscore: false
+           ignore_img_padding_area: true
+           align_feature_batch_size: 16
+
+Setting ``enabled: false`` or removing the block keeps the plain pi0.5 run
+unchanged: no projector is built, no hidden states are captured, and the worker
+does not run the extractor. When alignment is on, the VLA images skip the random
+crop and rotate augmentations (color jitter still applies) so the spatial layout
+matches the frozen target.
+
+The frozen weights are not shipped with RLinf. Download an OmniVGGT checkpoint
+(or a VGGT ``model.pt``) and point ``vggt_weight_path`` at the directory. The
+frozen model always runs in eval mode under ``no_grad`` on the training rank's
+device; ``align_feature_batch_size`` chunks it to bound activation memory.
+
+Training logs add ``align_loss`` (it typically starts near 1 and falls) and
+``action_loss`` next to the existing ``loss``.
+
+.. note::
+
+   The numerics follow the SLA JAX reference. The SLA PyTorch port differs in
+   three places that this implementation does **not** copy: it keeps geometric
+   augmentation and feeds the extractor an unaugmented copy, it mixes adapt
+   layers with an embedding + softmax, and it reads ``output_hidden_states``
+   (layer inputs) instead of block residual outputs.
+
+
 Visualize Advantages
 -------------------------
 

@@ -154,6 +154,12 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     subtask_classes = _resolve_subtask_classes(model_cfg)
 
     pi0_config = Pi0Config(**pi0_kwargs)
+    sla_raw = OmegaConf.select(model_cfg, "sla", default=None)
+    if sla_raw is not None:
+        from rlinf.models.embodiment.sla.config import SLAConfig
+
+        sla_data = OmegaConf.to_container(sla_raw, resolve=True)
+        pi0_config.sla = SLAConfig(**sla_data)
     rlt_cfg = build_rlt_config(model_cfg)
     runtime = {
         "num_steps": num_steps,
@@ -390,6 +396,10 @@ def _apply_openpi_param_dtypes(model, target_dtype) -> None:
     head = getattr(model, "subtask_classifier", None)
     if head is not None:
         head.to(dtype=head_dtype)
+
+    align_projector = getattr(model, "align_projector", None)
+    if align_projector is not None:
+        align_projector.to(dtype=head_dtype)
 
     sample_keys = (
         "img.stem.weight",

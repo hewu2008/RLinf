@@ -208,6 +208,7 @@ def preprocess_observation(
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
     rng: torch.Generator | None = None,
+    sf_align: bool = False,
 ) -> Observation:
     """Preprocess observations with optional image augmentations.
 
@@ -218,6 +219,11 @@ def preprocess_observation(
     default for every training caller) they fall back to the global torch
     RNG, matching upstream openpi. The eval path (``train=False``) applies
     no augmentation and is unaffected.
+
+    ``sf_align`` mirrors the SLA JAX ``preprocess_observation(sf_align=True)``:
+    geometric augmentation (random crop and rotate) is skipped for the
+    non-wrist cameras while color jitter still applies, so the spatial layout the
+    alignment loss compares against stays fixed.
     """
     if not set(image_keys).issubset(observation.images):
         raise ValueError(
@@ -252,7 +258,7 @@ def preprocess_observation(
                 aug_image = image[i]  # (H, W, C)
                 aug_image = aug_image.permute(2, 0, 1)  # (C, H, W) for torchvision
 
-                if "wrist" not in key:
+                if "wrist" not in key and not sf_align:
                     # Random crop (95% of size) then resize back
                     h, w = aug_image.shape[1], aug_image.shape[2]
                     crop_h, crop_w = int(h * 0.95), int(w * 0.95)

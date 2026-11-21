@@ -1,0 +1,7 @@
+# SLA spatial alignment runtime.
+#
+# The vendored VGGT/OmniVGGT tree imports only packages the embodied environment
+# already carries (torch, torchvision, einops, scipy, huggingface_hub, Pillow).
+# The feature extractor additionally reads the frozen OmniVGGT checkpoint through
+# `safetensors`, which is not a core RLinf dependency, so it is pinned here.
+safetensors

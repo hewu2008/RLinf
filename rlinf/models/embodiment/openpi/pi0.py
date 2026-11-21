@@ -256,6 +256,15 @@ class Pi0(model.BaseModel):
                 int(config.num_subtask_classes),
             )
 
+        # Optional SLA alignment projector: built only when configured, so the
+        # default SFT path keeps the exact parameter set it had before.
+        self.sla_config = getattr(config, "sla", None)
+        self.align_projector = None
+        if self.sla_config is not None and self.sla_config.enabled:
+            from rlinf.models.embodiment.sla.align_projector import AlignProjector
+
+            self.align_projector = AlignProjector(paligemma_config.width, self.sla_config)
+
         # Optional PointNet
         if config.pcd:
             pointnet_config = pointnet.get_config(config.pointnet_variant)
@@ -486,8 +495,17 @@ class Pi0(model.BaseModel):
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
         return_prefix: bool = False,
+        sf_align: bool = False,
+        hidden_capture=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, model.Observation]:
         """Run one flow-matching pass.
+
+        Args:
+            sf_align: Disable geometric augmentation, matching SLA JAX
+                ``preprocess_observation(sf_align=True)``.
+            hidden_capture: Optional ``gemma.HiddenCaptureSpec`` for the SLA
+                alignment loss; when set the observation carries a captured
+                expert-0 block under ``observation["sla_hidden"]``.
 
         Returns:
             v_t, u_t: (B, action_horizon, action_dim) velocity predictions and targets.
@@ -500,7 +518,9 @@ class Pi0(model.BaseModel):
         # Preprocess first (requires float32 for image ops), then cast the
         # observation to embed_dtype for Gemma / SigLIP. Keep actions in
         # fp32 like the RL sampler: action / time projections stay fp32.
-        observation = model.preprocess_observation(observation, train=train, rng=rng)
+        observation = model.preprocess_observation(
+            observation, train=train, rng=rng, sf_align=sf_align
+        )
 
         observation = model._observation_to_dtype(observation, self.embed_dtype)
         actions = actions.to(dtype=torch.float32)
@@ -539,16 +559,69 @@ class Pi0(model.BaseModel):
         attn_mask = make_attn_mask(input_mask, ar_mask)
         positions = torch.cumsum(input_mask.int(), dim=1) - 1
 
-        prefix_out, suffix_out = self.llm(
-            [prefix_tokens, suffix_tokens],
-            positions=positions,
-            mask=attn_mask,
-            adarms_cond=[None, adarms_cond],
-            return_prefix=return_prefix,
-        )[0]
+        if hidden_capture is None:
+            prefix_out, suffix_out = self.llm(
+                [prefix_tokens, suffix_tokens],
+                positions=positions,
+                mask=attn_mask,
+                adarms_cond=[None, adarms_cond],
+                return_prefix=return_prefix,
+            )[0]
+            captured_hidden = None
+        else:
+            prefix_out, suffix_out, captured_hidden = self.llm(
+                [prefix_tokens, suffix_tokens],
+                positions=positions,
+                mask=attn_mask,
+                adarms_cond=[None, adarms_cond],
+                return_prefix=return_prefix,
+                hidden_capture=hidden_capture,
+            )
 
         v_t = self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
-        return v_t, u_t, prefix_out, observation
+        return v_t, u_t, prefix_out, observation, captured_hidden
+
+    def _sla_flow_terms(
+        self,
+        observation: model.Observation,
+        actions: torch.Tensor,
+        *,
+        train: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, model.Observation]:
+        """Run ``_flow_forward`` with capture and return the alignment loss.
+
+        Returns:
+            ``(per_element_flow_loss, prefix_out, captured_hidden, observation)``.
+        """
+        from rlinf.models.embodiment.openpi.modules.gemma import HiddenCaptureSpec
+        from rlinf.models.embodiment.sla.config import image_hw
+
+        sla = self.sla_config
+        image_token_count = sum(
+            (height // 14) * (width // 14)
+            for height, width in (image_hw(img) for img in observation.images.values())
+        )
+        layer_index = None if sla.vla_adapt_layers_align else sla.vla_layers_align
+        if layer_index is not None and layer_index < 0:
+            layer_index = len(self.llm.layers) + layer_index
+        capture = HiddenCaptureSpec(
+            expert_index=0, layer_index=layer_index, token_count=image_token_count
+        )
+        v_t, u_t, prefix_out, processed, hidden = self._flow_forward(
+            observation,
+            actions,
+            train=train,
+            return_prefix=True,
+            sf_align=True,
+            hidden_capture=capture,
+        )
+        per_element_loss = torch.square(v_t - u_t)
+        if hidden is None:
+            raise RuntimeError(
+                "SLA alignment loss is enabled but no hidden state was captured; "
+                "check that _flow_forward ran with hidden_capture."
+            )
+        return per_element_loss, prefix_out, hidden, processed
 
     def compute_loss(
         self,
@@ -565,7 +638,7 @@ class Pi0(model.BaseModel):
         Returns:
             loss: (B, action_horizon, action_dim) per-element MSE
         """
-        v_t, u_t, _, _ = self._flow_forward(
+        v_t, u_t, _, _, _ = self._flow_forward(
             observation, actions, train=train, rng=rng, noise=noise, time=time
         )
         return torch.square(v_t - u_t)
@@ -587,7 +660,7 @@ class Pi0(model.BaseModel):
             subtask_ce: (B,) token cross-entropy, zeros when subtask prediction
                 is disabled.
         """
-        v_t, u_t, prefix_out, processed = self._flow_forward(
+        v_t, u_t, prefix_out, processed, _ = self._flow_forward(
             observation,
             actions,
             train=train,
@@ -943,7 +1016,7 @@ class Pi0(model.BaseModel):
 
     @property
     def _no_split_names(self) -> list[str] | None:
-        return [
+        names = [
             "action_in_proj",
             "action_out_proj",
             "state_proj",
@@ -955,6 +1028,9 @@ class Pi0(model.BaseModel):
             "head",  # bf16 multi-modal projector
             "subtask_classifier",  # pi0.5 subtask classification head
         ]
+        if getattr(self, "align_projector", None) is not None:
+            names.append("align_projector")
+        return names
 
     def _mark_fsdp_wrap_names(self) -> None:
         """Mark modules so RLinf's FSDP lambda policy can find leaf projects."""
@@ -1135,6 +1211,28 @@ class Pi0(model.BaseModel):
         observation, actions = self._unpack_sft_batch(data)
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
+        if self.align_projector is not None:
+            align_targets = data.get("align_targets") if isinstance(data, dict) else None
+            align_mask = data.get("align_mask") if isinstance(data, dict) else None
+            if align_targets is None or align_mask is None:
+                raise ValueError(
+                    "SLA training requires 'align_targets' and 'align_mask' in the "
+                    "SFT batch; the worker did not inject them."
+                )
+            per_element_loss, _, hidden, _ = self._sla_flow_terms(
+                observation, actions, train=True
+            )
+            align_loss = self.align_projector(
+                hidden,
+                align_targets.to(hidden.device),
+                align_mask.to(hidden.device).bool(),
+            )
+            vla_loss = self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
+            return {
+                "loss": vla_loss + self.sla_config.align_loss_coeff * align_loss,
+                "vla_loss": vla_loss,
+                "align_loss": align_loss,
+            }
         if not self.rlt_cfg.use_rlt:
             if self.train_subtask_prediction:
                 per_element_loss, subtask_ce = self.compute_loss_terms(

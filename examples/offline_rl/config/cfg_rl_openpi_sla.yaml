@@ -1,0 +1,145 @@
+# Usage: bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi_sla
+#
+# pi0.5 CFG training with the SLA spatial alignment loss (Spatial Forcing).
+# The alignment terms follow the SLA JAX reference; the only extra loss is
+# ``align_loss_coeff * align_loss`` on top of flow + subtask. Delete the
+# ``sla`` block (or set ``enabled: false``) to recover the plain pi0.5 run.
+
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:REPO_PATH}/examples/offline_rl/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,env,rollout: 1
+
+runner:
+  task_type: sft
+  logger:
+    log_path: "../results"
+    project_name: rlinf
+    experiment_name: "cfg_sft"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: -1
+  max_steps: 6000
+  val_check_interval: -1
+  save_interval: 1000
+  log_interval: 1
+
+data:
+  num_workers: 8
+  advantage_tag: "parts"
+  balance_dataset_weights: true
+  seed: 42
+
+  train_data_paths:
+    - dataset_path: "/data/4T-2/dataset/hewu2008/part_sorting_20261027_subtask"
+      type: "sft"
+      weight: 1.0
+
+algorithm:
+  adv_type: gae
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 16
+  global_batch_size: 32
+  seed: 0
+
+  model:
+    precision: null
+    # Merged ZERITH pi05_zerith_subtask_cls checkpoint (no LoRA keys left in it,
+    # subtask_classifier weights included); fresh adapters are injected on load.
+    model_path: "/data/4T-1/hewu/model_zoo/pi05_zerith_subtask_cls_rlinf"
+    model_type: "cfg_model"
+    add_value_head: False
+    is_lora: true
+    lora_rank: 32
+    openpi_data:
+      norm_stats_path: "/data/4T-1/hewu/model_zoo/pi05_zerith_subtask_cls_rlinf/zerith/norm_stats.json"
+    openpi:
+      config_name: "pi05_zerith"
+      cfgrl_guidance_scale: 1.0
+      unconditional_prob: 0.1
+      train_expert_only: False
+      guidance_type: "positive"
+      positive_only_conditional: true
+      # Token-level subtask prediction plus the classification head on the same
+      # frames: the head reads the Subtask cue in one prefix forward, and its
+      # class ids are the subtasks.jsonl indices (0..num_subtask_classes-1).
+      train_subtask_prediction: true
+      subtask_loss_weight: 0.1
+      max_subtask_len: 24
+      subtask_classification: true
+      num_subtask_classes: 13
+      # The head shares the actor optimizer and lr; no separate param group.
+      subtask_class_loss_weight: 0.1
+
+      # SLA spatial alignment. ``enabled: false`` or removing this block gives
+      # the plain pi0.5 forward path bit-for-bit.
+      sla:
+        enabled: true
+        # auto|vggt|omnivggt; ``auto`` infers from vggt_weight_path.
+        align_target_model: "omnivggt"
+        # Directory containing OmniVGGT.safetensors (or VGGT model.pt). Not
+        # shipped with the repo; point this at your local copy.
+        vggt_weight_path: "/data/4T-1/zhangrui/Spatial-Forcing/SLA/checkpoints/omnivggt"
+        vggt_dim: 1024
+        align_loss_coeff: 0.5
+        # Expert-0 block index; gemma_2b depth is 18, negatives index from the end.
+        vla_layers_align: 12
+        vla_adapt_layers_align: false
+        # Target layer; OmniVGGT has 24 blocks, -1 is the last.
+        vggt_layers_align: -1
+        vggt_adapt_layers_align: false
+        pooling_func: "bilinear"
+        use_vggt_pe: true
+        use_vlm_norm: true
+        iSF_zscore: false
+        ignore_img_padding_area: true
+        # Frozen extractor chunk size, to bound activation memory.
+        align_feature_batch_size: 16
+
+  optim:
+    # Warm start from a converged subtask_cls checkpoint: action loss already sits
+    # near 6e-3, so a large peak only perturbs the head. 6000 steps over 98
+    # episodes keeps the horizon inside one epoch instead of repeating it twice.
+    lr: 2.0e-6
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    lr_scheduler: "cosine"
+    lr_warmup_steps: 200
+    # null: derived from runner max_steps/max_epochs by the FSDP SFT worker.
+    total_training_steps: null
+    min_lr: 5.0e-7
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "no_shard"
+    use_orig_params: True
+    gradient_checkpointing: False
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

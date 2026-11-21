@@ -1814,8 +1814,41 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
 
         _validate_steam_ensemble_cfg(cfg.actor)
+        _validate_sla_cfg(cfg.actor)
 
     return cfg
+
+
+def _validate_sla_cfg(actor_cfg: DictConfig) -> None:
+    """Check the optional SLA alignment block on the actor model.
+
+    The ``SLAConfig`` dataclass validates field values; here we additionally
+    require the frozen target weights to exist, because that cannot be checked
+    without touching the filesystem.
+    """
+    model_cfg = actor_cfg.get("model", None)
+    if model_cfg is None:
+        return
+    sla = OmegaConf.select(model_cfg, "openpi.sla", default=None)
+    if sla is None or not bool(OmegaConf.select(sla, "enabled", default=False)):
+        return
+    from rlinf.models.embodiment.sla.config import SLAConfig, infer_target_model
+
+    sla_config = SLAConfig(**OmegaConf.to_container(sla, resolve=True))
+    target_model = infer_target_model(sla_config)
+    filename = (
+        "OmniVGGT.safetensors" if target_model == "omnivggt" else "model.pt"
+    )
+    weight_path = os.path.join(sla_config.vggt_weight_path, filename)
+    assert os.path.exists(weight_path), (
+        "actor.model.openpi.sla.vggt_weight_path must contain the frozen "
+        f"{target_model} weights; expected {weight_path}."
+    )
+    assert sla_config.vla_layers_align != 0 or sla_config.vla_adapt_layers_align, (
+        "sla.vla_layers_align=0 without vla_adapt_layers_align would capture the "
+        "embedding output, not a block output; set a layer index or enable "
+        "vla_adapt_layers_align."
+    )
 
 
 def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:

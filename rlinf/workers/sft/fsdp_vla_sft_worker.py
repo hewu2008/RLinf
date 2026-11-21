@@ -27,6 +27,28 @@ from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 class FSDPVlaSftWorker(FSDPSftWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
+        self._sla_injector = None
+        self._sla_injector_built = False
+
+    def _get_sla_injector(self):
+        """Lazily build the SLA feature injector on first training use."""
+        if not self._sla_injector_built:
+            self._sla_injector = self._build_sla_injector()
+            self._sla_injector_built = True
+        return self._sla_injector
+
+    def _build_sla_injector(self):
+        """Build the SLA feature injector when the config enables alignment."""
+        from omegaconf import OmegaConf
+
+        sla = OmegaConf.select(self.cfg.actor.model, "openpi.sla", default=None)
+        if sla is None or not bool(OmegaConf.select(sla, "enabled", default=False)):
+            return None
+        from rlinf.models.embodiment.sla.config import SLAConfig
+        from rlinf.models.embodiment.sla.injector import SlaBatchInjector
+
+        sla_config = SLAConfig(**OmegaConf.to_container(sla, resolve=True))
+        return SlaBatchInjector(sla_config, device=self.device)
 
     def init_worker(self):
         # SFT forwards draw augmentation, noise and time from the global RNGs;
@@ -90,6 +112,24 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         raise NotImplementedError("eval is not supported for embodied sft right now.")
 
     def get_train_model_output(self, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        sla_injector = self._get_sla_injector()
+        if sla_injector is not None:
+            observation = None
+            if isinstance(batch, dict):
+                observation = batch.get("observation")
+            elif isinstance(batch, (tuple, list)) and len(batch) == 2:
+                observation = batch[0]
+            if observation is not None and getattr(observation, "images", None):
+                align_targets, align_mask = sla_injector.inject(
+                    observation.images, observation.image_masks
+                )
+                device = self.device
+                if isinstance(batch, dict):
+                    batch = dict(batch)
+                else:
+                    batch = {"observation": batch[0], "actions": batch[1]}
+                batch["align_targets"] = align_targets.to(device, non_blocking=True)
+                batch["align_mask"] = align_mask.to(device, non_blocking=True)
         with self.amp_context:
             output = self.model(forward_type=ForwardType.SFT, data=batch)
 

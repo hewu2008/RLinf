@@ -3845,6 +3845,7 @@ def test_compute_loss_terms_returns_zero_without_subtask():
             torch.zeros(1, 2, 3),
             None,
             None,
+            None,
         ),
     )
     flow, ce = Pi0.compute_loss_terms(fake, None, torch.zeros(1, 2, 3))

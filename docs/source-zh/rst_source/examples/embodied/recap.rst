@@ -584,6 +584,59 @@ Step 4：CFG Training
 - ``train/actor/loss``：策略训练损失
 - ``train/actor/grad_norm``：梯度范数
 
+SLA 空间对齐训练（可选）
+----------------------------------------
+
+Step 4 可以在 flow-matching 损失之上可选地叠加 Spatial Forcing 论文中的 SLA 空间对齐损失。
+策略在训练时还要把自己的图像 token 特征对齐到一个冻结的 VGGT/OmniVGGT 特征提取器上，从而增强
+空间 grounding，而推理路径完全不变。
+
+总损失变为 ``flow_loss + align_loss_coeff * align_loss``（若开启 subtask，再叠加对应损失）。
+对齐损失取 expert-0 第 ``vla_layers_align`` 层的前缀图像 token，与冻结目标模型第 ``vggt_layers_align``
+层特征（经 bilinear 重采样到 VLA token 网格）做 masked cosine 对齐。它只是训练期正则，CFG guidance
+采样、subtask 头与 RTC 均不受影响。
+
+**开启方式**：在 ``actor.model.openpi`` 下增加 ``sla`` 块（或直接使用随仓库提供的
+``examples/offline_rl/config/cfg_rl_openpi_sla.yaml``）：
+
+.. code:: yaml
+
+   actor:
+     model:
+       openpi:
+         sla:
+           enabled: true
+           align_target_model: "omnivggt"   # auto|vggt|omnivggt
+           vggt_weight_path: /path/to/omnivggt   # 目录内含 OmniVGGT.safetensors
+           vggt_dim: 1024
+           align_loss_coeff: 0.5
+           vla_layers_align: 12             # gemma_2b 共 18 层；负数从末尾计
+           vla_adapt_layers_align: false
+           vggt_layers_align: -1            # OmniVGGT 共 24 层
+           vggt_adapt_layers_align: false
+           pooling_func: "bilinear"
+           use_vggt_pe: true
+           use_vlm_norm: true
+           iSF_zscore: false
+           ignore_img_padding_area: true
+           align_feature_batch_size: 16
+
+``enabled: false`` 或删除该块时，训练路径与原版 pi0.5 完全一致：不构建 projector、不捕获 hidden、
+worker 也不运行提取器。开启对齐时，VLA 输入图像跳过随机裁剪与旋转增强（颜色抖动保留），使空间
+布局与冻结目标一致。
+
+冻结权重不随 RLinf 提供。请下载 OmniVGGT checkpoint（或 VGGT ``model.pt``），并把
+``vggt_weight_path`` 指向该目录。冻结模型始终以 eval 模式在本 rank 训练卡上 ``no_grad`` 运行；
+``align_feature_batch_size`` 对其分块以限制显存占用。
+
+训练日志会在现有 ``loss`` 之外新增 ``align_loss``（通常从约 1 起步并下降）与 ``action_loss``。
+
+.. note::
+
+   数值语义以 SLA 的 JAX 参考实现为准。SLA 自带的 PyTorch 移植版有三处差异，本实现**不**跟随：
+   它保留几何增强并给提取器喂未增强副本；adapt-layers 用 embedding + softmax 混合；
+   hidden 索引采用 ``output_hidden_states``（层输入）而非 Block 残差输出。
+
 可视化优势分布
 ----------------------------------------
 

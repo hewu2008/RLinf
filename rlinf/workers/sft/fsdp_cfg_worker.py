@@ -96,6 +96,31 @@ class FSDPCfgWorker(FSDPSftWorker):
         self.global_step = 0
         self._data_epoch = 0
         self._data_iter_offset = 0
+        self._sla_injector = None
+        self._sla_injector_built = False
+
+    def _get_sla_injector(self):
+        """Lazily build the SLA feature injector on first training use.
+
+        The frozen target model is several gigabytes; deferring it keeps the
+        FSDP setup peak and eval-only runs from paying for weights they do not
+        need.
+        """
+        if not self._sla_injector_built:
+            self._sla_injector = self._build_sla_injector()
+            self._sla_injector_built = True
+        return self._sla_injector
+
+    def _build_sla_injector(self):
+        """Build the SLA feature injector when the config enables alignment."""
+        sla = OmegaConf.select(self.cfg.actor.model, "openpi.sla", default=None)
+        if sla is None or not bool(OmegaConf.select(sla, "enabled", default=False)):
+            return None
+        from rlinf.models.embodiment.sla.config import SLAConfig
+        from rlinf.models.embodiment.sla.injector import SlaBatchInjector
+
+        sla_config = SLAConfig(**OmegaConf.to_container(sla, resolve=True))
+        return SlaBatchInjector(sla_config, device=self.device)
 
     @staticmethod
     def _load_advantages_lookup(
@@ -518,6 +543,12 @@ class FSDPCfgWorker(FSDPSftWorker):
                 self._data_iter_offset += 1
 
                 register_pytree_dataclasses(observation)
+                align_targets = align_mask = None
+                sla_injector = self._get_sla_injector()
+                if sla_injector is not None:
+                    align_targets, align_mask = sla_injector.inject(
+                        observation.images, observation.image_masks
+                    )
                 observation = tree_map(
                     lambda x: (
                         torch.as_tensor(x)
@@ -529,14 +560,21 @@ class FSDPCfgWorker(FSDPSftWorker):
                 actions = actions.to(torch.float32).to(self.device, non_blocking=True)
                 advantage = advantage.to(self.device, non_blocking=True)
 
-                with self.amp_context:
-                    loss, metrics_data = self.model(
-                        data={
-                            "observation": observation,
-                            "actions": actions,
-                            "advantage": advantage,
-                        },
+                model_data = {
+                    "observation": observation,
+                    "actions": actions,
+                    "advantage": advantage,
+                }
+                if align_targets is not None:
+                    model_data["align_targets"] = align_targets.to(
+                        self.device, non_blocking=True
                     )
+                    model_data["align_mask"] = align_mask.to(
+                        self.device, non_blocking=True
+                    )
+
+                with self.amp_context:
+                    loss, metrics_data = self.model(data=model_data)
                     loss = loss.mean()
 
                 loss = loss / self.gradient_accumulation

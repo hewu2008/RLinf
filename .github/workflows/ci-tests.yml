@@ -183,6 +183,8 @@ jobs:
               - *shared
               - *inference
               - 'rlinf/robotics/**'
+              # test_sla_align.py imports the SLA model package directly.
+              - 'rlinf/models/embodiment/sla/**'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
