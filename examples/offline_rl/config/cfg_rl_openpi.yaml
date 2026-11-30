@@ -28,7 +28,7 @@ runner:
 
   max_epochs: -1
   # max_steps: 6000
-  max_steps: 60000
+  max_steps: 100000
   val_check_interval: -1
   # save_interval: 1000
   save_interval: 2000
