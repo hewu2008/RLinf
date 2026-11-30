@@ -91,7 +91,7 @@ actor:
     # near 6e-3, so a large peak only perturbs the head. 6000 steps over 98
     # episodes keeps the horizon inside one epoch instead of repeating it twice.
     # lr: 2.0e-6
-    lr: 2.0e-5
+    lr: 5.0e-5
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-8
