@@ -73,6 +73,11 @@ from rlinf.models.embodiment.openpi.transforms.subtask import (
     load_subtask_table,
     load_subtasks,
 )
+from rlinf.models.embodiment.openpi_cfg import _freeze_except_subtask_classifier
+from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+    OpenPi0Config,
+    OpenPi0ForCFGActionPrediction,
+)
 from rlinf.scheduler import Worker
 from rlinf.utils.env_helpers import HistoryManager
 from rlinf.utils.env_helpers.delay_sampler import (
@@ -3629,6 +3634,113 @@ def test_subtask_classifier_maps_cue_to_logits():
         SubtaskClassifier(width=8, hidden_dim=4, num_classes=0)
 
 
+def test_subtask_head_only_config_requires_an_enabled_classifier():
+    with pytest.raises(ValueError, match="subtask_classification=True"):
+        OpenPi0Config(subtask_head_only=True)
+
+    assert (
+        OpenPi0Config(
+            subtask_head_only=True,
+            subtask_classification=True,
+            train_subtask_prediction=True,
+            num_subtask_classes=2,
+            subtask_class_loss_weight=1.0,
+        ).subtask_head_only
+        is True
+    )
+
+
+def test_subtask_head_only_config_requires_positive_class_loss_weight():
+    with pytest.raises(ValueError, match="positive subtask_class_loss_weight"):
+        OpenPi0Config(
+            subtask_head_only=True,
+            subtask_classification=True,
+            train_subtask_prediction=True,
+            num_subtask_classes=2,
+            subtask_class_loss_weight=0.0,
+        )
+
+
+def test_subtask_head_only_forward_returns_only_class_loss():
+    class_loss = torch.tensor(2.0, requires_grad=True)
+    model = SimpleNamespace(
+        config=SimpleNamespace(positive_only_conditional=False, unconditional_prob=0.0),
+        subtask_head_only=True,
+        subtask_class_loss_weight=1.0,
+        subtask_class_ce=lambda prefix_out, observation: (
+            class_loss,
+            torch.tensor(0.75),
+            torch.tensor(1.0),
+        ),
+        _preprocess_observation=lambda observation, train: (
+            {},
+            {},
+            torch.zeros(1, 1, dtype=torch.long),
+            torch.ones(1, 1, dtype=torch.bool),
+            torch.zeros(1, 1, dtype=torch.long),
+            torch.ones(1, 1, dtype=torch.bool),
+            torch.zeros(1, 1, dtype=torch.long),
+            torch.ones(1, 1, dtype=torch.bool),
+            torch.zeros(1, 1),
+        ),
+        _compute_flow_losses=lambda **kwargs: (
+            torch.tensor(100.0),
+            torch.ones(1),
+            torch.zeros(1, 2, 3),
+            None,
+        ),
+        _sla_hidden_capture_spec=lambda images: None,
+    )
+    data = {
+        "observation": SimpleNamespace(),
+        "actions": torch.zeros(1, 1, 1),
+        "advantage": torch.ones(1, dtype=torch.bool),
+    }
+
+    loss, metrics = OpenPi0ForCFGActionPrediction.forward(
+        model,
+        data,
+        time=torch.zeros(1),
+        noise=torch.zeros(1, 1, 1),
+    )
+
+    assert torch.equal(loss, class_loss)
+    assert metrics["subtask_head_only"] == 1.0
+    assert metrics["subtask_class_accuracy"] == 0.75
+
+
+def test_freeze_except_subtask_classifier_leaves_only_the_head_trainable():
+    class _Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Linear(4, 4)
+            self.subtask_classifier = SubtaskClassifier(
+                width=4, hidden_dim=3, num_classes=2
+            )
+
+    model = _Policy()
+    trainable = _freeze_except_subtask_classifier(model)
+
+    assert len(trainable) == 6
+    assert all(name.startswith("subtask_classifier.") for name in trainable)
+    assert all(
+        parameter.requires_grad
+        for name, parameter in model.named_parameters()
+        if name.startswith("subtask_classifier.")
+    )
+    assert not any(
+        parameter.requires_grad
+        for name, parameter in model.named_parameters()
+        if not name.startswith("subtask_classifier.")
+    )
+
+
+def test_freeze_except_subtask_classifier_requires_a_head():
+    model = torch.nn.Linear(2, 2)
+    with pytest.raises(ValueError, match="initialized subtask_classifier"):
+        _freeze_except_subtask_classifier(model)
+
+
 def test_subtask_classifier_follows_the_backbone_dtype():
     """FSDP1 flattens one wrap unit into one dtype; the head must match it."""
     from rlinf.models.embodiment.openpi import _apply_openpi_param_dtypes
@@ -3678,6 +3790,13 @@ def test_subtask_class_loss_ignores_unannotated_frames():
     )
     assert zeros_count.item() == 0.0
     assert zeros_loss.item() == 0.0 and zeros_accuracy.item() == 0.0
+
+    differentiable_logits = logits.clone().requires_grad_(True)
+    zero_loss, _, _ = subtask_class_loss(
+        differentiable_logits, torch.tensor([-1, -1, -1])
+    )
+    zero_loss.backward()
+    assert differentiable_logits.grad is not None
 
 
 def test_subtask_classifier_resolution_prefers_the_head():

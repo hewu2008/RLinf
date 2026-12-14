@@ -765,6 +765,12 @@ Subtask 预测训练（可选）
 （``examples/offline_rl/config/cfg_rl_openpi.yaml``）。训练日志新增 ``subtask_class_loss`` 与
 ``subtask_class_accuracy``。
 
+如果需要给已有动作 checkpoint 新增并从零训练分类头，可设置 ``subtask_head_only: true``。
+模型会先加载 checkpoint 和 LoRA 结构，再冻结除 6 个 ``subtask_classifier.*`` 张量外的全部参数；
+返回的损失只包含分类交叉熵，因此动作损失和 token 级子任务损失不会更新任何参数。如果原
+checkpoint 中没有分类头，新分类头会随机初始化。示例配置见
+``examples/offline_rl/config/cfg_rl_openpi_classifier_only.yaml``。
+
 .. note::
 
    开启子任务后 prompt 布局发生变化（新增 ``Subtask: ...`` 段），位置编码整体平移，

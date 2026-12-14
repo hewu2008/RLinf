@@ -202,6 +202,9 @@ class OpenPi0Config(Pi0Config):
     subtask_class_hidden_dim: int = 512
     # Weight of the subtask class cross-entropy added to the action loss.
     subtask_class_loss_weight: float = 0.1
+    # Train only the classifier on a frozen policy. This is a post-training
+    # mode for adding a classifier to an existing action checkpoint.
+    subtask_head_only: bool = False
 
     # Optional SLA spatial alignment loss. ``None`` (the default) keeps the
     # original pi0.5 forward path unchanged.
@@ -231,6 +234,15 @@ class OpenPi0Config(Pi0Config):
         overrides onto the instance instead of rebuilding the dataclass, which
         is why this check is also called from the model constructor.
         """
+        if self.subtask_head_only:
+            if not self.subtask_classification:
+                raise ValueError(
+                    "subtask_head_only requires subtask_classification=True."
+                )
+            if self.subtask_class_loss_weight <= 0.0:
+                raise ValueError(
+                    "subtask_head_only requires a positive subtask_class_loss_weight."
+                )
         if not self.subtask_classification:
             return
         if not self.train_subtask_prediction:
@@ -307,6 +319,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         self.max_subtask_len = int(config.max_subtask_len)
         config.validate_subtask_classification()
         self.subtask_classification = bool(config.subtask_classification)
+        self.subtask_head_only = bool(config.subtask_head_only)
         self.subtask_class_loss_weight = float(config.subtask_class_loss_weight)
         self.subtask_classifier: SubtaskClassifier | None = None
         if self.subtask_classification:
@@ -766,6 +779,24 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                 hidden_capture=hidden_capture,
             )
         )
+
+        if self.subtask_head_only:
+            class_loss, class_accuracy, class_count = self.subtask_class_ce(
+                prefix_out, observation
+            )
+            total_loss = self.subtask_class_loss_weight * class_loss
+            metrics = {
+                "subtask_head_only": 1.0,
+                "subtask_class_count": float(class_count.detach().item()),
+            }
+            # ``subtask_class_loss`` returns a differentiable zero when a batch
+            # has no annotated frames, so backward remains well-defined.
+            if float(class_count.detach().item()) > 0.0:
+                metrics["subtask_class_loss"] = float(class_loss.detach().item())
+                metrics["subtask_class_accuracy"] = float(
+                    class_accuracy.detach().item()
+                )
+            return total_loss, metrics
 
         conditional_count = conditional_mask.sum().item()
         unconditional_count = (~conditional_mask).sum().item()

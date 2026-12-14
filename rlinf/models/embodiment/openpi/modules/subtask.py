@@ -131,8 +131,9 @@ def subtask_class_loss(
     valid = labels >= 0
     count = valid.sum()
     if int(count) == 0:
-        zeros = logits.new_zeros(())
-        return zeros, zeros, count.to(logits.dtype)
+        zero_loss = logits.sum().float() * 0.0
+        zero_accuracy = logits.new_zeros(())
+        return zero_loss, zero_accuracy, count.to(logits.dtype)
 
     targets = labels[valid]
     selected = logits[valid].float()

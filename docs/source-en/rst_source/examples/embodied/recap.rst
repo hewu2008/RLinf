@@ -790,6 +790,13 @@ has no separate parameter group. The CFG-RL example enables it by default
 (``examples/offline_rl/config/cfg_rl_openpi.yaml``). Training logs add ``subtask_class_loss`` and
 ``subtask_class_accuracy``.
 
+To add and train only the head on an existing action checkpoint, set ``subtask_head_only: true``.
+The model loads the checkpoint and its LoRA structure first, then freezes every parameter except
+the six ``subtask_classifier.*`` tensors. The returned loss is only the class cross-entropy, so
+action and token-level subtask losses do not update any weights in this mode. If the checkpoint
+does not contain a classifier head, the new head starts from random initialization. See
+``examples/offline_rl/config/cfg_rl_openpi_classifier_only.yaml``.
+
 .. note::
 
    Enabling the subtask stage changes the prompt layout (a ``Subtask: ...`` segment is inserted),

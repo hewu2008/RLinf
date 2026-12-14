@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 import os
 from typing import TYPE_CHECKING
 
@@ -52,6 +53,40 @@ def _apply_vlm_lora(model, rank: int) -> None:
     )
     for name, param in vlm.named_parameters():
         param.requires_grad = "lora_" in name
+
+
+def _freeze_except_subtask_classifier(model) -> list[str]:
+    """Freeze every parameter except the subtask classification head.
+
+    This runs after checkpoint loading and LoRA injection so adapters added by
+    either step are frozen too. The optimizer only receives trainable
+    parameters, making the classifier head the sole trainable parameter set.
+
+    Args:
+        model: CFG policy containing a ``subtask_classifier`` module.
+
+    Returns:
+        Names of the parameters left trainable.
+    """
+    classifier = getattr(model, "subtask_classifier", None)
+    if classifier is None:
+        raise ValueError(
+            "subtask_head_only requires an initialized subtask_classifier."
+        )
+    for parameter in model.parameters():
+        parameter.requires_grad = False
+    for parameter in classifier.parameters():
+        parameter.requires_grad = True
+    trainable = [
+        name for name, parameter in model.named_parameters() if parameter.requires_grad
+    ]
+    invalid = [name for name in trainable if not name.startswith("subtask_classifier.")]
+    if invalid or not trainable:
+        raise RuntimeError(
+            "subtask_head_only must leave only subtask_classifier parameters "
+            f"trainable; got {trainable}."
+        )
+    return trainable
 
 
 def _sla_config_from_dict(raw) -> "SLAConfig | None":
@@ -119,6 +154,12 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     if override_config_kwargs is not None:
         for key, val in override_config_kwargs.items():
             actor_model_config.__dict__[key] = val
+    if actor_model_config.subtask_head_only:
+        actor_train_config = get_openpi_config(
+            config_name,
+            model_path=str(cfg.model_path),
+            data_kwargs=cfg.get("openpi_data"),
+        )
     sla_config = _sla_config_from_dict(actor_model_config.__dict__.get("sla"))
     actor_model_config.__dict__["sla"] = sla_config
     checkpoint_dir = download.maybe_download(str(cfg.model_path))
@@ -178,12 +219,25 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         # Same FSDP1 dtype-uniformity reason as the subtask head; the cosine loss
         # itself is computed in fp32.
         model.align_projector.to(dtype=torch.bfloat16)
+    if actor_model_config.subtask_head_only:
+        if sla_enabled:
+            raise ValueError(
+                "subtask_head_only cannot be combined with an SLA alignment loss."
+            )
+        trainable_names = _freeze_except_subtask_classifier(model)
+        logging.getLogger(__name__).info(
+            "subtask_head_only enabled; trainable parameters: %s",
+            ", ".join(trainable_names),
+        )
     data_config = actor_train_config.data.create(
         actor_train_config.assets_dirs, actor_model_config
     )
     if data_config.asset_id is None:
         raise ValueError("Asset id is required to load norm stats.")
-    norm_stats = _checkpoints.load_norm_stats(checkpoint_dir, data_config.asset_id)
+    if actor_model_config.subtask_head_only and data_config.norm_stats is not None:
+        norm_stats = data_config.norm_stats
+    else:
+        norm_stats = _checkpoints.load_norm_stats(checkpoint_dir, data_config.asset_id)
 
     repack_transforms = transforms.Group()
     default_prompt = None
