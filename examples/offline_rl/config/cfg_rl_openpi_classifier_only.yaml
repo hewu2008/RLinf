@@ -80,6 +80,7 @@ actor:
 
   optim:
     lr: 5.0e-4
+    use_fp32_master_params: true
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-8
@@ -93,7 +94,10 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    use_orig_params: True
+    # Strict head-only training freezes nearly every auto-wrapped unit. FSDP1
+    # can then fail while writing original parameter views back at the first
+    # forward, so keep flat parameters for this opt-in configuration.
+    use_orig_params: False
     gradient_checkpointing: False
     mixed_precision:
       param_dtype: ${actor.model.precision}

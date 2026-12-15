@@ -183,7 +183,11 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     if actor_model_config.train_expert_only:
         model.freeze_vlm()
 
-    if os.path.exists(full_weights_path):
+    if actor_model_config.subtask_head_only:
+        from .classifier_only import load_classifier_only_checkpoint
+
+        load_classifier_only_checkpoint(model, cfg, checkpoint_dir)
+    elif os.path.exists(full_weights_path):
         model_state_dict = torch.load(full_weights_path, map_location="cpu")
         model.load_state_dict(model_state_dict, strict=False)
         _warn_if_aligner_not_pretrained(
@@ -206,11 +210,15 @@ def get_model(cfg: DictConfig, torch_dtype=None):
                 loaded_keys.update(handle.keys())
         _warn_if_aligner_not_pretrained(loaded_keys, checkpoint_dir, sla_enabled)
 
-    if cfg.get("is_lora", False):
+    if cfg.get("is_lora", False) and not actor_model_config.subtask_head_only:
         _apply_vlm_lora(model, int(cfg.get("lora_rank") or 32))
 
-    model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
-    if model.subtask_classifier is not None:
+    if not actor_model_config.subtask_head_only:
+        model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
+    if (
+        model.subtask_classifier is not None
+        and not actor_model_config.subtask_head_only
+    ):
         # FSDP1 flattens the parameters of one wrap unit into a single tensor
         # and requires one dtype. The head is not a wrap unit of its own, so it
         # has to follow the backbone precision it shares a unit with.

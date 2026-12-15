@@ -394,6 +394,15 @@ def get_model(cfg: DictConfig):
     ):
         model = model.to(Worker.torch_device_type)
 
+    if model_type == SupportedModel.CFG_MODEL.value and cfg.get("openpi", {}).get(
+        "subtask_head_only", False
+    ):
+        from rlinf.models.embodiment.openpi_cfg import _freeze_except_subtask_classifier
+
+        # The classifier-only builder has already restored the full PEFT model.
+        _freeze_except_subtask_classifier(model)
+        return model
+
     if cfg.is_lora:
         from peft import (
             LoraConfig,

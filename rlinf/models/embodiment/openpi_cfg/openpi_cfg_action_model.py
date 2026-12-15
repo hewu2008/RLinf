@@ -303,6 +303,9 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         ]
         if getattr(self, "align_projector", None) is not None:
             names.append("align_projector")
+        if self.config.subtask_head_only:
+            # Frozen FP32 adapters need separate flat parameters from BF16 bases.
+            names.append("classifier_frozen_lora")
         return names
 
     def __init__(

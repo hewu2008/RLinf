@@ -3741,6 +3741,136 @@ def test_freeze_except_subtask_classifier_requires_a_head():
         _freeze_except_subtask_classifier(model)
 
 
+def _small_classifier_only_policy():
+    from transformers import GemmaConfig, GemmaForCausalLM
+
+    model = torch.nn.Module()
+    model.paligemma_with_expert = torch.nn.Module()
+    model.paligemma_with_expert.paligemma = GemmaForCausalLM(
+        GemmaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+        )
+    )
+    model.subtask_classifier = SubtaskClassifier(16, 8, 3)
+    return model
+
+
+def _save_classifier_only_source(tmp_path):
+    from peft import LoraConfig, get_peft_model
+
+    source = _small_classifier_only_policy()
+    source.paligemma_with_expert.paligemma.bfloat16()
+    source.paligemma_with_expert.paligemma = get_peft_model(
+        source.paligemma_with_expert.paligemma,
+        LoraConfig(
+            r=2,
+            lora_alpha=2,
+            target_modules=[
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+                "lm_head",
+            ],
+        ),
+    )
+    with torch.no_grad():
+        for name, param in source.named_parameters():
+            if "lora_B." in name:
+                param.normal_(std=0.02)
+    state = {
+        key: value.clone()
+        for key, value in source.state_dict().items()
+        if not key.startswith("subtask_classifier.")
+    }
+    path = tmp_path / "actor/model_state_dict/full_weights.pt"
+    path.parent.mkdir(parents=True)
+    torch.save(state, path)
+    return source, state, path
+
+
+def test_classifier_only_restores_lora_and_updates_only_head(tmp_path):
+    from rlinf.models.embodiment.openpi_cfg.classifier_only import (
+        load_classifier_only_checkpoint,
+    )
+
+    source, state, _ = _save_classifier_only_source(tmp_path)
+    model = _small_classifier_only_policy()
+    cfg = OmegaConf.create({"is_lora": True, "lora_rank": 2})
+    load_classifier_only_checkpoint(model, cfg, str(tmp_path))
+    _freeze_except_subtask_classifier(model)
+    for key, value in state.items():
+        restored = model.state_dict()[key]
+        assert restored.dtype == value.dtype
+        assert torch.equal(restored, value), key
+    assert all(p.dtype == torch.float32 for p in model.subtask_classifier.parameters())
+    tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    source.eval()
+    model.eval()
+    with torch.no_grad():
+        expected = source.paligemma_with_expert.paligemma(tokens).logits
+        actual = model.paligemma_with_expert.paligemma(tokens).logits
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad], lr=0.01
+    )
+    assert {id(p) for group in optimizer.param_groups for p in group["params"]} == {
+        id(p) for p in model.subtask_classifier.parameters()
+    }
+    features = torch.randn(8, 16)
+    labels = torch.arange(8) % 3
+    initial_loss = torch.nn.functional.cross_entropy(
+        model.subtask_classifier(features), labels
+    )
+    for _ in range(20):
+        optimizer.zero_grad()
+        loss = torch.nn.functional.cross_entropy(
+            model.subtask_classifier(features), labels
+        )
+        loss.backward()
+        optimizer.step()
+    assert loss.item() < initial_loss.item()
+    for key, value in state.items():
+        assert torch.equal(model.state_dict()[key], value), key
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing_lora", "unexpected", "shape", "partial_head"]
+)
+def test_classifier_only_rejects_incomplete_checkpoint(tmp_path, damage):
+    from rlinf.models.embodiment.openpi_cfg.classifier_only import (
+        load_classifier_only_checkpoint,
+    )
+
+    _, state, path = _save_classifier_only_source(tmp_path)
+    key = next(key for key in state if "lora_B." in key)
+    if damage == "missing_lora":
+        del state[key]
+    elif damage == "unexpected":
+        state["unexpected.weight"] = torch.ones(1)
+    elif damage == "shape":
+        state[key] = state[key][:1]
+    else:
+        state["subtask_classifier.norm.bias"] = torch.zeros(16)
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="restore every backbone and LoRA"):
+        load_classifier_only_checkpoint(
+            _small_classifier_only_policy(),
+            OmegaConf.create({"is_lora": True, "lora_rank": 2}),
+            str(tmp_path),
+        )
+
+
 def test_subtask_classifier_follows_the_backbone_dtype():
     """FSDP1 flattens one wrap unit into one dtype; the head must match it."""
     from rlinf.models.embodiment.openpi import _apply_openpi_param_dtypes
